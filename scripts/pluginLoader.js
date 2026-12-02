@@ -1,6 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-const PLUGIN_LOADER_VERSION = "2.5.2";
+const PLUGIN_LOADER_VERSION = "2.6.0";
 exports.PLUGIN_LOADER_VERSION = PLUGIN_LOADER_VERSION;
 exports.attachWebContents = attachWebContents;
 exports.translateTrayItem = translateTrayItem;
@@ -2152,6 +2152,290 @@ function ensureSysBridgeStarted(pluginPath) {
     return sysBridgeRuntime.startPromise;
 }
 
+const memoryBridgeRuntime = {
+    server: null,
+    port: 0,
+    token: crypto.randomBytes(24).toString("hex"),
+    startPromise: null,
+    pluginPath: "",
+    worker: null,
+    workerBuf: "",
+    workerSeq: 0,
+    pending: new Map(),
+    idleTimer: null,
+    idleMs: 60000,
+};
+
+function stopMemoryWorkerGraceful() {
+    if (memoryBridgeRuntime.idleTimer) {
+        clearTimeout(memoryBridgeRuntime.idleTimer);
+        memoryBridgeRuntime.idleTimer = null;
+    }
+    const w = memoryBridgeRuntime.worker;
+    if (!w) {
+        return;
+    }
+    memoryBridgeRuntime.worker = null;
+    memoryBridgeRuntime.workerBuf = "";
+    try {
+        if (w.stdin && !w.stdin.destroyed) {
+            w.stdin.write(JSON.stringify({ action: "shutdown", args: {} }) + "\n");
+            w.stdin.end();
+        }
+    }
+    catch {}
+    const killTimer = setTimeout(() => {
+        try { w.kill(); } catch {}
+    }, 1500);
+    if (typeof killTimer.unref === "function") {
+        killTimer.unref();
+    }
+    for (const [, entry] of memoryBridgeRuntime.pending.entries()) {
+        clearTimeout(entry.timer);
+        entry.resolve({ ok: false, error: "Memory worker entering standby" });
+    }
+    memoryBridgeRuntime.pending.clear();
+}
+
+function scheduleMemoryWorkerIdle(delayMs) {
+    if (memoryBridgeRuntime.idleTimer) {
+        clearTimeout(memoryBridgeRuntime.idleTimer);
+    }
+    const ms = Math.max(2000, Number(delayMs) || memoryBridgeRuntime.idleMs);
+    memoryBridgeRuntime.idleTimer = setTimeout(() => {
+        memoryBridgeRuntime.idleTimer = null;
+        if (memoryBridgeRuntime.pending.size === 0) {
+            stopMemoryWorkerGraceful();
+        }
+        else {
+            scheduleMemoryWorkerIdle(15000);
+        }
+    }, ms);
+    if (typeof memoryBridgeRuntime.idleTimer.unref === "function") {
+        memoryBridgeRuntime.idleTimer.unref();
+    }
+}
+
+function ensureMemoryDaemonWorker(pluginPath) {
+    if (memoryBridgeRuntime.worker && !memoryBridgeRuntime.worker.killed) {
+        return memoryBridgeRuntime.worker;
+    }
+    const scriptPath = path.join(pluginPath, "scripts", "memory_core.py");
+    if (!fs.existsSync(scriptPath)) {
+        return null;
+    }
+    const pyBin = process.platform === "win32" ? "python" : "python3";
+    const child = child_process.spawn(pyBin, [scriptPath, "--daemon"], {
+        cwd: pluginPath,
+        env: { ...process.env, PYTHONIOENCODING: "utf-8" },
+        windowsHide: true,
+    });
+    memoryBridgeRuntime.worker = child;
+    memoryBridgeRuntime.workerBuf = "";
+
+    child.stdout.on("data", (chunk) => {
+        memoryBridgeRuntime.workerBuf += chunk.toString("utf8");
+        let nl = memoryBridgeRuntime.workerBuf.indexOf("\n");
+        while (nl !== -1) {
+            const line = memoryBridgeRuntime.workerBuf.slice(0, nl).trim();
+            memoryBridgeRuntime.workerBuf = memoryBridgeRuntime.workerBuf.slice(nl + 1);
+            nl = memoryBridgeRuntime.workerBuf.indexOf("\n");
+            if (!line) continue;
+            try {
+                const parsed = JSON.parse(line);
+                const reqId = parsed && parsed._req_id;
+                if (reqId !== undefined && memoryBridgeRuntime.pending.has(reqId)) {
+                    const entry = memoryBridgeRuntime.pending.get(reqId);
+                    memoryBridgeRuntime.pending.delete(reqId);
+                    clearTimeout(entry.timer);
+                    delete parsed._req_id;
+                    entry.resolve(parsed);
+                }
+            }
+            catch {}
+        }
+    });
+
+    const onWorkerDown = (reason) => {
+        if (memoryBridgeRuntime.worker === child) {
+            memoryBridgeRuntime.worker = null;
+            memoryBridgeRuntime.workerBuf = "";
+        }
+        for (const [, entry] of memoryBridgeRuntime.pending.entries()) {
+            clearTimeout(entry.timer);
+            entry.resolve({ ok: false, error: reason || "Memory worker exited" });
+        }
+        memoryBridgeRuntime.pending.clear();
+    };
+    child.on("error", (err) => onWorkerDown(String(err && err.message ? err.message : err)));
+    child.on("close", () => onWorkerDown("Memory worker closed"));
+    return child;
+}
+
+function sendMemoryJson(res, statusCode, payload, origin) {
+    const headers = {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+        Vary: "Origin",
+    };
+    if (origin) {
+        headers["Access-Control-Allow-Origin"] = origin;
+        headers["Access-Control-Allow-Headers"] = "Content-Type, X-Agy-Memory-Token";
+        headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS";
+    }
+    res.writeHead(statusCode, headers);
+    res.end(JSON.stringify(payload));
+}
+
+function readMemoryReqBody(req, maxBytes = 2 * 1024 * 1024) {
+    return new Promise((resolve, reject) => {
+        const chunks = [];
+        let total = 0;
+        req.on("data", (chunk) => {
+            total += chunk.length;
+            if (total > maxBytes) {
+                reject(new Error("Payload too large"));
+                try { req.destroy(); } catch {}
+                return;
+            }
+            chunks.push(chunk);
+        });
+        req.on("end", () => {
+            try {
+                const raw = Buffer.concat(chunks).toString("utf8").trim();
+                resolve(raw ? JSON.parse(raw) : {});
+            }
+            catch (err) {
+                reject(err);
+            }
+        });
+        req.on("error", reject);
+    });
+}
+
+function runMemoryCoreRpc(pluginPath, action, args) {
+    return new Promise((resolve) => {
+        const worker = ensureMemoryDaemonWorker(pluginPath);
+        if (!worker || !worker.stdin || worker.stdin.destroyed) {
+            resolve({ ok: false, error: `Missing or unavailable memory_core.py at ${pluginPath}` });
+            return;
+        }
+        const reqId = ++memoryBridgeRuntime.workerSeq;
+        const timer = setTimeout(() => {
+            memoryBridgeRuntime.pending.delete(reqId);
+            resolve({ ok: false, error: "Memory RPC timeout" });
+        }, 12000);
+        memoryBridgeRuntime.pending.set(reqId, { resolve, timer });
+        scheduleMemoryWorkerIdle(memoryBridgeRuntime.idleMs);
+        try {
+            worker.stdin.write(JSON.stringify({ id: reqId, action, args: args || {} }) + "\n");
+        }
+        catch (err) {
+            clearTimeout(timer);
+            memoryBridgeRuntime.pending.delete(reqId);
+            stopMemoryWorkerGraceful();
+            resolve({ ok: false, error: String(err && err.message ? err.message : err) });
+        }
+    });
+}
+
+async function handleMemoryBridgeRequest(req, res) {
+    const origin = typeof req.headers.origin === "string" ? req.headers.origin : "";
+    if (req.method === "OPTIONS") {
+        sendMemoryJson(res, 200, { ok: true }, origin);
+        return;
+    }
+    const token = String(req.headers["x-agy-memory-token"] || "");
+    if (token !== memoryBridgeRuntime.token) {
+        sendMemoryJson(res, 403, { ok: false, error: "Forbidden" }, origin);
+        return;
+    }
+    const reqUrl = String(req.url || "").split("?")[0];
+    if (reqUrl === "/memory/health") {
+        sendMemoryJson(
+            res,
+            200,
+            {
+                ok: true,
+                pluginPath: memoryBridgeRuntime.pluginPath || "",
+                workerState: memoryBridgeRuntime.worker ? "active" : "idle_standby",
+            },
+            origin
+        );
+        return;
+    }
+    if (reqUrl === "/memory/idle" && req.method === "POST") {
+        if (memoryBridgeRuntime.worker) {
+            scheduleMemoryWorkerIdle(10000);
+        }
+        sendMemoryJson(
+            res,
+            200,
+            { ok: true, workerState: memoryBridgeRuntime.worker ? "cooling_down" : "idle_standby" },
+            origin
+        );
+        return;
+    }
+    if (reqUrl === "/memory/rpc" && req.method === "POST") {
+        try {
+            const body = await readMemoryReqBody(req);
+            const action = typeof body.action === "string" ? body.action.trim() : "";
+            if (!action) {
+                sendMemoryJson(res, 400, { ok: false, error: "Missing action" }, origin);
+                return;
+            }
+            const result = await runMemoryCoreRpc(memoryBridgeRuntime.pluginPath, action, body.args || {});
+            sendMemoryJson(res, result && result.ok === false ? 400 : 200, result, origin);
+        }
+        catch (err) {
+            sendMemoryJson(res, 500, { ok: false, error: String(err && err.message ? err.message : err) }, origin);
+        }
+        return;
+    }
+    sendMemoryJson(res, 404, { ok: false, error: "Unknown route" }, origin);
+}
+
+function ensureMemoryBridgeStarted(pluginPath) {
+    if (pluginPath) {
+        memoryBridgeRuntime.pluginPath = pluginPath;
+    }
+    if (memoryBridgeRuntime.port > 0 && memoryBridgeRuntime.server) {
+        return Promise.resolve({
+            url: `http://127.0.0.1:${memoryBridgeRuntime.port}`,
+            token: memoryBridgeRuntime.token,
+            pluginPath: memoryBridgeRuntime.pluginPath || "",
+        });
+    }
+    if (memoryBridgeRuntime.startPromise) {
+        return memoryBridgeRuntime.startPromise;
+    }
+    memoryBridgeRuntime.startPromise = new Promise((resolve) => {
+        try {
+            const server = http.createServer((req, res) => {
+                void handleMemoryBridgeRequest(req, res);
+            });
+            server.on("error", () => resolve(null));
+            server.listen(0, "127.0.0.1", () => {
+                const addr = server.address();
+                memoryBridgeRuntime.server = server;
+                memoryBridgeRuntime.port = addr && typeof addr === "object" ? addr.port : 0;
+                if (typeof server.unref === "function") {
+                    server.unref();
+                }
+                resolve({
+                    url: `http://127.0.0.1:${memoryBridgeRuntime.port}`,
+                    token: memoryBridgeRuntime.token,
+                    pluginPath: memoryBridgeRuntime.pluginPath || "",
+                });
+            });
+        }
+        catch {
+            resolve(null);
+        }
+    });
+    return memoryBridgeRuntime.startPromise;
+}
+
 function attachWebContents(contents) {
     if (!contents || typeof contents.on !== "function") {
         return;
@@ -2240,6 +2524,9 @@ function attachWebContents(contents) {
                 const kbBridgeInfo = p.dirName === "antigravity-kb"
                     ? await ensureKbBridgeStarted(p.pluginPath)
                     : null;
+                const memoryBridgeInfo = p.dirName === "antigravity-memory"
+                    ? await ensureMemoryBridgeStarted(p.pluginPath)
+                    : null;
                 const sysBridgeInfo = p.dirName === "antigravity-context-menu"
                     ? await ensureSysBridgeStarted(p.pluginPath)
                     : null;
@@ -2252,10 +2539,13 @@ function attachWebContents(contents) {
                     const kbBridgeStmt = kbBridgeInfo
                         ? `window.__AGY_KB_BRIDGE__ = ${JSON.stringify(kbBridgeInfo)};\n`
                         : "";
+                    const memoryBridgeStmt = memoryBridgeInfo
+                        ? `window.__AGY_MEMORY_BRIDGE__ = ${JSON.stringify(memoryBridgeInfo)};\n`
+                        : "";
                     const sysBridgeStmt = sysBridgeInfo
                         ? `window.__AGY_SYSTEM_BRIDGE__ = ${JSON.stringify({ ...sysBridgeInfo, activePlugins: activePluginDirs })};\n`
                         : "";
-                    const widgetCode = `(function(){\ntry{\nwindow.__AGY_PLUGIN_META__ = ${meta};\n${historyInitStmt}${kbBridgeStmt}${sysBridgeStmt}${script.code}\n}catch(err){console.warn('[AgyPluginLoader]', err);}\n})();`;
+                    const widgetCode = `(function(){\ntry{\nwindow.__AGY_PLUGIN_META__ = ${meta};\n${historyInitStmt}${kbBridgeStmt}${memoryBridgeStmt}${sysBridgeStmt}${script.code}\n}catch(err){console.warn('[AgyPluginLoader]', err);}\n})();`;
                     void Promise.resolve(contents.executeJavaScript(widgetCode, true))
                         .then(() => writePluginLog(p.pluginPath, `Injected UI script ${p.dirName}:${script.rel} (app v${appVersion}) into ${url}`))
                         .catch((err) => writePluginLog(p.pluginPath, `Inject UI script error for ${p.dirName}:${script.rel} (app v${appVersion}): ${err}`));
