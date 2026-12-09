@@ -1,6 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-const PLUGIN_LOADER_VERSION = "2.6.0";
+const PLUGIN_LOADER_VERSION = "2.6.3";
 exports.PLUGIN_LOADER_VERSION = PLUGIN_LOADER_VERSION;
 exports.attachWebContents = attachWebContents;
 exports.translateTrayItem = translateTrayItem;
@@ -14,6 +14,11 @@ exports.resolveSafeKbPath = resolveSafeKbPath;
 exports.scanKbVault = scanKbVault;
 exports.searchKbVault = searchKbVault;
 exports.resolveSystemPath = resolveSystemPath;
+exports.writeFileAtomic = writeFileAtomic;
+exports.launchTerminalAtDir = launchTerminalAtDir;
+exports.ensureSysBridgeStarted = ensureSysBridgeStarted;
+exports.runMemoryCoreRpc = runMemoryCoreRpc;
+exports.sendMemoryJson = sendMemoryJson;
 
 const child_process = require("child_process");
 const crypto = require("crypto");
@@ -117,11 +122,24 @@ function resolveSafePluginFile(pluginPath, relPath) {
     return target;
 }
 
+const UI_PLUGIN_CACHE_TTL_MS = 2000;
+let activeUiPluginCache = null;
+
 function getActiveUiPlugins() {
     const geminiConfigDir = path.join(os.homedir(), ".gemini", "config");
     const pluginsRoot = path.join(geminiConfigDir, "plugins");
-    if (!fs.existsSync(pluginsRoot)) {
+    let mtimeMs;
+    try {
+        mtimeMs = fs.statSync(pluginsRoot).mtimeMs;
+    }
+    catch {
+        activeUiPluginCache = null;
         return [];
+    }
+    const now = Date.now();
+    if (activeUiPluginCache?.root === pluginsRoot && activeUiPluginCache.mtimeMs === mtimeMs &&
+        now < activeUiPluginCache.expiresAt) {
+        return activeUiPluginCache.plugins;
     }
     const config = readJsonSafe(path.join(geminiConfigDir, "config.json")) || {};
     const configPlugins = config && typeof config.plugins === "object" && config.plugins ? config.plugins : {};
@@ -207,6 +225,7 @@ function getActiveUiPlugins() {
             result.push({ dirName, pluginPath, dict, engineCode, uiScripts });
         }
     }
+    activeUiPluginCache = { root: pluginsRoot, mtimeMs, expiresAt: now + UI_PLUGIN_CACHE_TTL_MS, plugins: result };
     return result;
 }
 
@@ -378,6 +397,7 @@ try{
   if(typeof window.fetch === 'function'){
     var origFetch = window.fetch;
     window.fetch = function(input, init){
+      if (init && init.__agyInternal) return origFetch.apply(this, arguments);
       var url = '';
       try{ url = typeof input === 'string' ? input : (input && input.url) || ''; }catch(_){}
       var idx = url.indexOf(PREFIX);
@@ -552,6 +572,10 @@ function mergeUsageHistory(existing, batch) {
         const prevIdx = indexByKey.get(key);
         const dateKey = ev.ts.slice(0, 10);
 
+        const previousTps = prevIdx === undefined ? null : events[prevIdx].tps;
+        // A partial snapshot can omit a speed that this turn has already reported.
+        if (previousTps > 0 && !(ev.tps > 0)) ev.tps = previousTps;
+
         if (prevIdx !== undefined) {
             const prev = events[prevIdx];
             if (
@@ -603,7 +627,7 @@ function mergeUsageHistory(existing, batch) {
         }
         applyDelta(mEntry, ev, 1);
         mEntry.lastUsedAt = ev.ts;
-        if (ev.tps !== null && ev.tps > 0 && prevIdx === undefined) {
+        if (ev.tps > 0 && !(previousTps > 0)) {
             mEntry.tpsSum = (mEntry.tpsSum || 0) + ev.tps;
             mEntry.tpsSamples = (mEntry.tpsSamples || 0) + 1;
             mEntry.avgTps = Number((mEntry.tpsSum / mEntry.tpsSamples).toFixed(2));
@@ -658,21 +682,35 @@ function mergeUsageHistory(existing, batch) {
     };
 }
 
-function writeUsageHistoryAtomic(pluginPath, data) {
+function writeFileAtomic(dst, content) {
+    if (!dst) {
+        return false;
+    }
+    const tmp = `${dst}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
     try {
-        const runtimeDir = path.join(pluginPath, "runtime");
-        fs.mkdirSync(runtimeDir, { recursive: true });
-        const dst = path.join(runtimeDir, "usage-history.json");
-        const tmp = `${dst}.${process.pid}.tmp`;
-        fs.writeFileSync(tmp, JSON.stringify(data, null, 2), "utf8");
-        if (fs.existsSync(dst)) {
-            fs.unlinkSync(dst);
-        }
+        fs.mkdirSync(path.dirname(dst), { recursive: true });
+        fs.writeFileSync(tmp, content, "utf8");
         fs.renameSync(tmp, dst);
+        return true;
     }
     catch {
-        // Ignore persistence write errors
+        return false;
     }
+    finally {
+        try {
+            if (fs.existsSync(tmp)) {
+                fs.unlinkSync(tmp);
+            }
+        }
+        catch {
+            // Ignore temp cleanup failure
+        }
+    }
+}
+
+function writeUsageHistoryAtomic(pluginPath, data) {
+    const dst = path.join(pluginPath, "runtime", "usage-history.json");
+    writeFileAtomic(dst, JSON.stringify(data, null, 2));
 }
 
 // ==================== 轻量化 MD 知识库本地桥接 (KB Bridge) ====================
@@ -899,8 +937,8 @@ function resolveSafeKbRoot(rootPath) {
     if (typeof rootPath !== "string" || !rootPath.trim()) {
         return null;
     }
-    const expanded = rootPath.startsWith("~")
-        ? path.join(os.homedir(), rootPath.slice(1))
+    const expanded = /^~(?:$|[\\/])/.test(rootPath)
+        ? path.join(os.homedir(), rootPath.slice(2))
         : rootPath;
     const resolved = path.resolve(expanded);
     if (resolved === path.resolve(getDefaultKbVaultPath())) {
@@ -932,10 +970,11 @@ function resolveSafeKbPath(rootPath, relPath, options = {}) {
     const normalizedRel = requireMarkdown && !KB_MD_EXT_RE.test(cleaned) ? `${cleaned}.md` : cleaned;
     const base = path.resolve(rootPath);
     const target = path.resolve(base, normalizedRel);
-    if (target !== base && !target.startsWith(base + path.sep)) {
+    const relative = path.relative(base, target);
+    if (relative.startsWith("..") || path.isAbsolute(relative)) {
         return null;
     }
-    const posixRel = path.relative(base, target).replace(/\\/g, "/");
+    const posixRel = relative.replace(/\\/g, "/");
     return { fullPath: target, relPath: posixRel };
 }
 
@@ -1113,21 +1152,8 @@ function writeKbConfigAtomic(pluginPath, data) {
     if (!pluginPath || !data || typeof data !== "object") {
         return false;
     }
-    try {
-        const runtimeDir = path.join(pluginPath, "runtime");
-        fs.mkdirSync(runtimeDir, { recursive: true });
-        const dst = path.join(runtimeDir, "kb-config.json");
-        const tmp = `${dst}.${process.pid}.tmp`;
-        fs.writeFileSync(tmp, JSON.stringify(data, null, 2), "utf8");
-        if (fs.existsSync(dst)) {
-            fs.unlinkSync(dst);
-        }
-        fs.renameSync(tmp, dst);
-        return true;
-    }
-    catch {
-        return false;
-    }
+    const dst = path.join(pluginPath, "runtime", "kb-config.json");
+    return writeFileAtomic(dst, JSON.stringify(data, null, 2));
 }
 
 const kbBridgeRuntime = {
@@ -1429,6 +1455,7 @@ function ensureKbBridgeStarted(pluginPath) {
                 void handleKbBridgeRequest(req, res);
             });
             server.on("error", () => {
+                kbBridgeRuntime.startPromise = null;
                 resolve(null);
             });
             server.listen(0, "127.0.0.1", () => {
@@ -1448,6 +1475,7 @@ function ensureKbBridgeStarted(pluginPath) {
             });
         }
         catch {
+            kbBridgeRuntime.startPromise = null;
             resolve(null);
         }
     });
@@ -1648,10 +1676,9 @@ function readContextMenuConfigSafe(pluginPath) {
             enableOnInputs: true,
         },
     };
-    if (!pluginPath) {
-        return fallback;
-    }
+    if (!pluginPath) return null;
     const cfgPath = path.join(pluginPath, "runtime", "context-menu-config.json");
+    if (!fs.existsSync(cfgPath)) return null;
     const parsed = readJsonSafe(cfgPath, false);
     if (!parsed || typeof parsed !== "object") {
         return fallback;
@@ -1672,21 +1699,8 @@ function writeContextMenuConfigAtomic(pluginPath, data) {
     if (!pluginPath || !data || typeof data !== "object") {
         return false;
     }
-    try {
-        const runtimeDir = path.join(pluginPath, "runtime");
-        fs.mkdirSync(runtimeDir, { recursive: true });
-        const dst = path.join(runtimeDir, "context-menu-config.json");
-        const tmp = `${dst}.${process.pid}.tmp`;
-        fs.writeFileSync(tmp, JSON.stringify(data, null, 2), "utf8");
-        if (fs.existsSync(dst)) {
-            fs.unlinkSync(dst);
-        }
-        fs.renameSync(tmp, dst);
-        return true;
-    }
-    catch {
-        return false;
-    }
+    const dst = path.join(pluginPath, "runtime", "context-menu-config.json");
+    return writeFileAtomic(dst, JSON.stringify(data, null, 2));
 }
 
 function launchTerminalAtDir(targetDir, options = {}) {
@@ -1714,6 +1728,10 @@ function launchTerminalAtDir(targetDir, options = {}) {
                 child.unref();
                 return { ok: true, dir: resolvedDir, command };
             }
+            const b64CdCmd = Buffer.from(
+                `Set-Location -LiteralPath '${escapedDir}'`,
+                "utf16le"
+            ).toString("base64");
             const child = child_process.spawn(
                 "powershell.exe",
                 [
@@ -1721,12 +1739,15 @@ function launchTerminalAtDir(targetDir, options = {}) {
                     "-WindowStyle",
                     "Hidden",
                     "-Command",
-                    `if (Get-Command wt.exe -ErrorAction SilentlyContinue) { Start-Process wt.exe -ArgumentList @('-d', '${escapedDir}') } else { Start-Process powershell.exe -ArgumentList @('-NoExit', '-Command', "Set-Location -LiteralPath '${escapedDir}'") }`,
+                    `if (Get-Command wt.exe -ErrorAction SilentlyContinue) { Start-Process wt.exe -ArgumentList @('-d', '${escapedDir}') } else { Start-Process powershell.exe -ArgumentList @('-NoExit', '-EncodedCommand', '${b64CdCmd}') }`,
                 ],
                 { detached: true, stdio: "ignore", windowsHide: true }
             );
             child.unref();
             return { ok: true, dir: resolvedDir };
+        }
+        if (command) {
+            return { ok: false, error: "Command execution in external terminal is not supported on this platform" };
         }
         if (process.platform === "darwin") {
             const child = child_process.spawn("open", ["-a", "Terminal", resolvedDir], {
@@ -1734,7 +1755,7 @@ function launchTerminalAtDir(targetDir, options = {}) {
                 stdio: "ignore",
             });
             child.unref();
-            return { ok: true, dir: resolvedDir, command };
+            return { ok: true, dir: resolvedDir };
         }
         const child = child_process.spawn("x-terminal-emulator", [], {
             cwd: resolvedDir,
@@ -1742,7 +1763,7 @@ function launchTerminalAtDir(targetDir, options = {}) {
             stdio: "ignore",
         });
         child.unref();
-        return { ok: true, dir: resolvedDir, command };
+        return { ok: true, dir: resolvedDir };
     }
     catch (err) {
         return { ok: false, error: String(err && err.message ? err.message : err) };
@@ -2127,6 +2148,7 @@ function ensureSysBridgeStarted(pluginPath) {
                 void handleSysBridgeRequest(req, res);
             });
             server.on("error", () => {
+                sysBridgeRuntime.startPromise = null;
                 resolve(null);
             });
             server.listen(0, "127.0.0.1", () => {
@@ -2142,10 +2164,12 @@ function ensureSysBridgeStarted(pluginPath) {
                     platform: process.platform,
                     homeDir: os.homedir(),
                     pluginPath: sysBridgeRuntime.pluginPath || "",
+                    unifiedContextMenu: true,
                 });
             });
         }
         catch {
+            sysBridgeRuntime.startPromise = null;
             resolve(null);
         }
     });
@@ -2229,11 +2253,13 @@ function ensureMemoryDaemonWorker(pluginPath) {
         cwd: pluginPath,
         env: { ...process.env, PYTHONIOENCODING: "utf-8" },
         windowsHide: true,
+        stdio: ["pipe", "pipe", "ignore"],
     });
     memoryBridgeRuntime.worker = child;
     memoryBridgeRuntime.workerBuf = "";
 
     child.stdout.on("data", (chunk) => {
+        if (memoryBridgeRuntime.worker !== child) return;
         memoryBridgeRuntime.workerBuf += chunk.toString("utf8");
         let nl = memoryBridgeRuntime.workerBuf.indexOf("\n");
         while (nl !== -1) {
@@ -2257,16 +2283,16 @@ function ensureMemoryDaemonWorker(pluginPath) {
     });
 
     const onWorkerDown = (reason) => {
-        if (memoryBridgeRuntime.worker === child) {
-            memoryBridgeRuntime.worker = null;
-            memoryBridgeRuntime.workerBuf = "";
-        }
+        if (memoryBridgeRuntime.worker !== child) return;
+        memoryBridgeRuntime.worker = null;
+        memoryBridgeRuntime.workerBuf = "";
         for (const [, entry] of memoryBridgeRuntime.pending.entries()) {
             clearTimeout(entry.timer);
             entry.resolve({ ok: false, error: reason || "Memory worker exited" });
         }
         memoryBridgeRuntime.pending.clear();
     };
+    child.stdin.on("error", (err) => onWorkerDown(err.message));
     child.on("error", (err) => onWorkerDown(String(err && err.message ? err.message : err)));
     child.on("close", () => onWorkerDown("Memory worker closed"));
     return child;
@@ -2278,7 +2304,7 @@ function sendMemoryJson(res, statusCode, payload, origin) {
         "Cache-Control": "no-store",
         Vary: "Origin",
     };
-    if (origin) {
+    if (origin && isHubUiUrl(origin)) {
         headers["Access-Control-Allow-Origin"] = origin;
         headers["Access-Control-Allow-Headers"] = "Content-Type, X-Agy-Memory-Token";
         headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS";
@@ -2414,7 +2440,10 @@ function ensureMemoryBridgeStarted(pluginPath) {
             const server = http.createServer((req, res) => {
                 void handleMemoryBridgeRequest(req, res);
             });
-            server.on("error", () => resolve(null));
+            server.on("error", () => {
+                memoryBridgeRuntime.startPromise = null;
+                resolve(null);
+            });
             server.listen(0, "127.0.0.1", () => {
                 const addr = server.address();
                 memoryBridgeRuntime.server = server;
@@ -2430,6 +2459,7 @@ function ensureMemoryBridgeStarted(pluginPath) {
             });
         }
         catch {
+            memoryBridgeRuntime.startPromise = null;
             resolve(null);
         }
     });

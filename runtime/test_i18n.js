@@ -75,34 +75,87 @@ for (const key of requiredExact) {
   assert(typeof dict.exact[key] === 'string' && dict.exact[key].length > 0, `Missing exact translation for: ${key}`);
 }
 
-// Helper mirroring i18n-engine.js translateString()
-const compiledPatterns = dict.patterns.map((p) => ({
-  regex: new RegExp(p.regex),
-  replacement: p.replacement,
-  chain: p.chain === true,
-  chainOnly: p.chainOnly === true,
-}));
-function translate(str) {
-  const trimmed = str.trim();
-  if (Object.prototype.hasOwnProperty.call(dict.exact, trimmed)) {
-    return str.replace(trimmed, dict.exact[trimmed]);
-  }
-  let current = trimmed;
-  let matched = false;
-  let chained = false;
-  for (const p of compiledPatterns) {
-    if (p.chainOnly && !chained) continue;
-    if (p.regex.test(current)) {
-      current = current.replace(p.regex, p.replacement);
-      matched = true;
-      if (p.chain) {
-        chained = true;
-      } else {
-        break;
-      }
-    }
-  }
-  return matched ? str.replace(trimmed, current) : str;
+// Verify i18n-engine.js translates TEXTAREA attributes (e.g. placeholder) while ignoring TEXTAREA text content
+const fakeDoc = {
+  readyState: 'complete',
+  body: null,
+};
+const textareaTextNode = { nodeType: 3, nodeValue: 'Yes, allow this time', parentElement: null };
+const tokens = "$& $$ $'";
+const attrs = {
+  title: '  Literal tokens  ',
+  placeholder: '(tell the agent what to do instead)',
+  'aria-label': 'Edit permission target',
+};
+const textareaEl = {
+  nodeType: 1,
+  tagName: 'TEXTAREA',
+  isContentEditable: false,
+  classList: { contains: () => false },
+  closest: () => null,
+  getAttribute: (k) => attrs[k] ?? null,
+  setAttribute: (k, v) => { attrs[k] = v; },
+  firstChild: textareaTextNode,
+  nextSibling: null,
+  isConnected: true,
+};
+textareaTextNode.parentElement = textareaEl;
+const buttonTextNode = { nodeType: 3, nodeValue: 'Submit', parentElement: null };
+const buttonAttrs = { title: '  Requires manual confirmation: ' + tokens + '  ' };
+const buttonEl = {
+  nodeType: 1,
+  tagName: 'BUTTON',
+  isContentEditable: false,
+  classList: { contains: () => false },
+  closest: () => null,
+  getAttribute: (k) => buttonAttrs[k] ?? null,
+  setAttribute: (k, v) => { buttonAttrs[k] = v; },
+  firstChild: buttonTextNode,
+  nextSibling: textareaEl,
+  isConnected: true,
+};
+buttonTextNode.parentElement = buttonEl;
+fakeDoc.body = {
+  nodeType: 1,
+  tagName: 'BODY',
+  isContentEditable: false,
+  classList: { contains: () => false },
+  closest: () => null,
+  getAttribute: () => null,
+  setAttribute: () => {},
+  firstChild: buttonEl,
+  nextSibling: null,
+  isConnected: true,
+};
+const sandboxWindow = {
+  __AGY_PLUGIN_I18N_DICT__: { ...dict, exact: { ...dict.exact, 'Literal tokens': tokens, ['E'.repeat(301)]: 'exact' },
+    patterns: [...dict.patterns, { regex: '^中文$', replacement: 'unexpected regex match' }] },
+};
+let observeChanges;
+const ctx = vm.createContext({
+  window: sandboxWindow,
+  document: fakeDoc,
+  Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+  MutationObserver: class {
+    constructor(cb) { observeChanges = cb; }
+    observe() {}
+    takeRecords() { return []; }
+  },
+  requestAnimationFrame: (fn) => fn(),
+  setTimeout,
+});
+vm.runInContext(engineCode, ctx);
+assert.strictEqual(buttonTextNode.nodeValue, '提交');
+assert.strictEqual(attrs.placeholder, '（告诉 Agent 改为执行什么操作）');
+assert.strictEqual(attrs.title, '  ' + tokens + '  ');
+assert.strictEqual(attrs['aria-label'], '编辑权限目标');
+assert.strictEqual(buttonAttrs.title, '  需要人工确认: ' + tokens + '  ');
+assert.strictEqual(textareaTextNode.nodeValue, 'Yes, allow this time', 'TEXTAREA text content must not be translated');
+
+function translate(text) {
+  buttonTextNode.nodeValue = text;
+  observeChanges([{ type: 'characterData', target: buttonTextNode }]);
+  return buttonTextNode.nodeValue;
 }
 
 assert.strictEqual(translate('Allow running npm test outside the sandbox?'), '允许running npm test outside the sandbox？');
@@ -156,73 +209,20 @@ assert.strictEqual(translate('Context and quota indicator'), '上下文与额度
 assert.strictEqual(translate('Plugin permissions'), '插件权限');
 assert.strictEqual(translate('Type your own answer'), '输入您自己的回答');
 
-// Verify i18n-engine.js translates TEXTAREA attributes (e.g. placeholder) while ignoring TEXTAREA text content
-const fakeDoc = {
-  readyState: 'complete',
-  body: null,
-};
-const textareaTextNode = { nodeType: 3, nodeValue: 'Yes, allow this time', parentElement: null };
-const attrs = {
-  placeholder: '(tell the agent what to do instead)',
-  'aria-label': 'Edit permission target',
-};
-const textareaEl = {
-  nodeType: 1,
-  tagName: 'TEXTAREA',
-  isContentEditable: false,
-  classList: { contains: () => false },
-  closest: () => null,
-  getAttribute: (k) => attrs[k] ?? null,
-  setAttribute: (k, v) => { attrs[k] = v; },
-  firstChild: textareaTextNode,
-  nextSibling: null,
-  isConnected: true,
-};
-textareaTextNode.parentElement = textareaEl;
-const buttonTextNode = { nodeType: 3, nodeValue: 'Submit', parentElement: null };
-const buttonEl = {
-  nodeType: 1,
-  tagName: 'BUTTON',
-  isContentEditable: false,
-  classList: { contains: () => false },
-  closest: () => null,
-  getAttribute: () => null,
-  setAttribute: () => {},
-  firstChild: buttonTextNode,
-  nextSibling: textareaEl,
-  isConnected: true,
-};
-buttonTextNode.parentElement = buttonEl;
-fakeDoc.body = {
-  nodeType: 1,
-  tagName: 'BODY',
-  isContentEditable: false,
-  classList: { contains: () => false },
-  closest: () => null,
-  getAttribute: () => null,
-  setAttribute: () => {},
-  firstChild: buttonEl,
-  nextSibling: null,
-  isConnected: true,
-};
-const sandboxWindow = {
-  __AGY_PLUGIN_I18N_DICT__: dict,
-};
-const ctx = vm.createContext({
-  window: sandboxWindow,
-  document: fakeDoc,
-  Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
-  MutationObserver: class {
-    observe() {}
-    takeRecords() { return []; }
-  },
-  requestAnimationFrame: (fn) => fn(),
-  setTimeout,
-});
-vm.runInContext(engineCode, ctx);
-assert.strictEqual(buttonTextNode.nodeValue, '提交');
-assert.strictEqual(attrs.placeholder, '（告诉 Agent 改为执行什么操作）');
-assert.strictEqual(attrs['aria-label'], '编辑权限目标');
-assert.strictEqual(textareaTextNode.nodeValue, 'Yes, allow this time', 'TEXTAREA text content must not be translated');
+buttonAttrs.title = 'Submit';
+buttonAttrs.placeholder = 'Continue';
+buttonTextNode.nodeValue = 'Skip';
+observeChanges([{ type: 'attributes', target: buttonEl, attributeName: 'title' }]);
+assert.strictEqual(buttonAttrs.title, '提交');
+assert.strictEqual(buttonAttrs.placeholder, 'Continue', 'other attributes must stay untouched');
+assert.strictEqual(buttonTextNode.nodeValue, 'Skip', 'attribute changes must leave descendants untouched');
+assert.strictEqual(translate('Skip'), '跳过');
+assert.strictEqual(buttonAttrs.placeholder, 'Continue', 'text updates must leave parent attributes untouched');
+
+const longText = 'Plugin: ' + 'x'.repeat(293);
+assert.strictEqual(translate(longText.slice(0, 300)), '插件: ' + 'x'.repeat(292));
+assert.strictEqual(translate(longText), longText);
+assert.strictEqual(translate('中文'), '中文', 'no ASCII letters should bypass the pattern loop');
+assert.strictEqual(translate('E'.repeat(301)), 'exact', 'exact entries take precedence over pruning');
 
 console.log(`Passed! exact=${Object.keys(dict.exact).length}, patterns=${dict.patterns.length}, tray=${Object.keys(dict.tray).length}`);

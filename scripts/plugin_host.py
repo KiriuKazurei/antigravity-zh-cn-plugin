@@ -186,6 +186,7 @@ def find_resources_dir(explicit_dir=None):
                 ],
                 text=True,
                 stderr=subprocess.DEVNULL,
+                creationflags=_win_no_window_flags(),
                 timeout=3,
             ).strip()
             if out and os.path.exists(out):
@@ -200,7 +201,6 @@ def find_resources_dir(explicit_dir=None):
             candidates.append(os.path.join(local_app_data, "Programs", "Antigravity", "resources"))
         if program_files:
             candidates.append(os.path.join(program_files, "Antigravity", "resources"))
-        candidates.append(r"K:\AI\Antigravity\resources")
     elif system == "Darwin":
         candidates.extend(
             [
@@ -322,26 +322,31 @@ def write_asar(dst_path, header, file_bytes):
     header_size = header_obj_size + 4
     magic = 4
 
-    tmp_path = dst_path + ".tmp"
-    with open(tmp_path, "wb") as out_f:
-        out_f.write(
-            struct.pack("<IIII", magic, header_size, header_obj_size, header_str_size)
-        )
-        out_f.write(padded_header)
+    tmp_path = f"{dst_path}.{os.getpid()}.tmp"
+    try:
+        with open(tmp_path, "wb") as out_f:
+            out_f.write(
+                struct.pack("<IIII", magic, header_size, header_obj_size, header_str_size)
+            )
+            out_f.write(padded_header)
 
-        def write_tree(node, parts):
-            for name, meta in node.get("files", {}).items():
-                cur = parts + [name]
-                if "files" in meta:
-                    write_tree(meta, cur)
-                elif not meta.get("unpacked"):
-                    out_f.write(file_bytes[tuple(cur)])
+            def write_tree(node, parts):
+                for name, meta in node.get("files", {}).items():
+                    cur = parts + [name]
+                    if "files" in meta:
+                        write_tree(meta, cur)
+                    elif not meta.get("unpacked") and "link" not in meta and "offset" in meta:
+                        out_f.write(file_bytes[tuple(cur)])
 
-        write_tree(header, [])
+            write_tree(header, [])
 
-    if os.path.exists(dst_path):
-        os.remove(dst_path)
-    os.rename(tmp_path, dst_path)
+        os.replace(tmp_path, dst_path)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
 
 def get_asar_version(asar_path):
@@ -553,35 +558,45 @@ def patch_tray_js(tray_js):
         else:
             warnings.append("dist/tray.js 未找到 MenuItem 锚点")
 
-    # Hook agent count formatting
-    old_count_block = """            countItem.label =
+    # Hook agent count formatting (v2.39.0+ formatRunningAgentsLabel helper -> legacy inline fallback)
+    m_fn = re.search(r"(function\s+formatRunningAgentsLabel\s*\(\s*(\w+)\s*\)\s*\{)", tray_js)
+    if m_fn:
+        cnt_var = m_fn.group(2)
+        inject_fn = (
+            f"{m_fn.group(1)}\n"
+            f"    const translatedCount = (0, pluginLoader_1.formatTrayAgentCount)({cnt_var});\n"
+            f"    if (translatedCount !== null && translatedCount !== undefined) return translatedCount;"
+        )
+        tray_js = tray_js.replace(m_fn.group(1), inject_fn, 1)
+    else:
+        old_count_block = """            countItem.label =
                 (count > 0 ? `${count}` : 'No') +
                     ' agent' +
                     (count === 1 ? '' : 's') +
                     ' running';"""
-    new_count_block = """            const translatedCount = (0, pluginLoader_1.formatTrayAgentCount)(count);
+        new_count_block = """            const translatedCount = (0, pluginLoader_1.formatTrayAgentCount)(count);
             countItem.label =
                 translatedCount ??
                     ((count > 0 ? `${count}` : 'No') +
                         ' agent' +
                         (count === 1 ? '' : 's') +
                         ' running');"""
-    if old_count_block in tray_js:
-        tray_js = tray_js.replace(old_count_block, new_count_block, 1)
-    else:
-        m_cnt = re.search(
-            r"countItem\.label\s*=\s*(\(count\s*>\s*0\s*\?\s*`\$\{count\}`\s*:\s*'No'\)\s*\+\s*' agent'\s*\+\s*\(count\s*===\s*1\s*\?\s*''\s*:\s*'s'\)\s*\+\s*' running');",
-            tray_js,
-        )
-        if m_cnt:
-            expr = m_cnt.group(1).rstrip(";")
-            tray_js = tray_js.replace(
-                m_cnt.group(0),
-                f"const translatedCount = (0, pluginLoader_1.formatTrayAgentCount)(count);\n            countItem.label = translatedCount ?? ({expr});",
-                1,
-            )
+        if old_count_block in tray_js:
+            tray_js = tray_js.replace(old_count_block, new_count_block, 1)
         else:
-            warnings.append("dist/tray.js 未找到 updateTrayAgentCount 锚点")
+            m_cnt = re.search(
+                r"countItem\.label\s*=\s*(\(count\s*>\s*0\s*\?\s*`\$\{count\}`\s*:\s*'No'\)\s*\+\s*' agent'\s*\+\s*\(count\s*===\s*1\s*\?\s*''\s*:\s*'s'\)\s*\+\s*' running');",
+                tray_js,
+            )
+            if m_cnt:
+                expr = m_cnt.group(1).rstrip(";")
+                tray_js = tray_js.replace(
+                    m_cnt.group(0),
+                    f"const translatedCount = (0, pluginLoader_1.formatTrayAgentCount)(count);\n            countItem.label = translatedCount ?? ({expr});",
+                    1,
+                )
+            else:
+                warnings.append("dist/tray.js 未找到 updateTrayAgentCount 锚点")
 
     return tray_js, warnings
 
@@ -673,6 +688,7 @@ def sync_to_plugins_dir():
         "loader.log",
         "heal.log",
         "heal_state.json",
+        "context-menu-config.json",
         "kb-config.json",
         "notify.log",
         "notifier-config.json",
@@ -903,8 +919,10 @@ def cmd_restore(explicit_dir=None):
         else:
             print(f"错误: 找不到原版备份 {KIRIU_BAK_FILENAME}（也未找到历史备份 {LEGACY_BAK_FILENAME}）")
             sys.exit(1)
+    tmp_restore = f"{asar_path}.{os.getpid()}.restore.tmp"
     try:
-        shutil.copy2(restore_src, asar_path)
+        shutil.copy2(restore_src, tmp_restore)
+        os.replace(tmp_restore, asar_path)
         if os.path.exists(staged_path):
             os.remove(staged_path)
         pref = load_global_heal_pref()
@@ -916,6 +934,12 @@ def cmd_restore(explicit_dir=None):
     except PermissionError:
         print("错误: app.asar 正在被运行中的 Antigravity 占用，请先完全退出 Antigravity 再重试。")
         sys.exit(1)
+    finally:
+        if os.path.exists(tmp_restore):
+            try:
+                os.remove(tmp_restore)
+            except OSError:
+                pass
 
 
 def load_heal_state():
@@ -1154,7 +1178,7 @@ def is_antigravity_running(default_on_error=True):
         if system == "Darwin":
             rc = subprocess.run(["pgrep", "-x", "Antigravity"], capture_output=True).returncode
             return rc == 0
-        rc = subprocess.run(["pgrep", "-f", "antigravity"], capture_output=True).returncode
+        rc = subprocess.run(["pgrep", "-x", "antigravity"], capture_output=True).returncode
         return rc == 0
     except Exception:
         return default_on_error
@@ -1200,7 +1224,7 @@ def polite_close_antigravity():
                 return
         subprocess.run(["pkill", "-TERM", "-x", "Antigravity"], capture_output=True)
     else:
-        subprocess.run(["pkill", "-TERM", "-f", "Antigravity"], capture_output=True)
+        subprocess.run(["pkill", "-TERM", "-x", "antigravity"], capture_output=True)
         for _ in range(12):
             time.sleep(0.5)
             if not is_antigravity_running():

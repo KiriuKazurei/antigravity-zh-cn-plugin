@@ -108,8 +108,10 @@
 
     if (exactMap.has(trimmed)) {
       const translated = exactMap.get(trimmed);
-      return str.replace(trimmed, translated);
+      return str.replace(trimmed, () => translated);
     }
+
+    if (trimmed.length > 300 || !/[A-Za-z]/.test(trimmed)) return null;
 
     let current = trimmed;
     let matched = false;
@@ -129,7 +131,7 @@
     }
 
     if (matched) {
-      return str.replace(trimmed, current);
+      return str.replace(trimmed, () => current);
     }
 
     return null;
@@ -152,11 +154,11 @@
 
   const TRANSLATED_ATTRS = ['placeholder', 'title', 'aria-label'];
 
-  function translateElementAttributes(el) {
+  function translateElementAttributes(el, attrs = TRANSLATED_ATTRS) {
     if (!el || el.nodeType !== Node.ELEMENT_NODE) return;
     if (shouldIgnoreElement(el, true)) return;
 
-    for (const attr of TRANSLATED_ATTRS) {
+    for (const attr of attrs) {
       const val = el.getAttribute(attr);
       if (val) {
         const translated = translateString(val);
@@ -195,6 +197,7 @@
 
   let scheduled = false;
   const dirtyRoots = new Set();
+  const dirtyAttributes = new Map();
 
   const observer = new MutationObserver((mutations) => {
     if (isModifyingDOM) return;
@@ -202,11 +205,18 @@
     for (const m of mutations) {
       if (m.type === 'childList') {
         for (let i = 0; i < m.addedNodes.length; i++) {
-          scheduleTranslation(m.addedNodes[i]);
+          dirtyRoots.add(m.addedNodes[i]);
         }
-      } else if (m.type === 'characterData' || m.type === 'attributes') {
-        scheduleTranslation(m.target);
+      } else if (m.type === 'characterData') {
+        dirtyRoots.add(m.target); // walkAndTranslate handles a text node directly.
+      } else if (m.type === 'attributes') {
+        if (!dirtyAttributes.has(m.target)) dirtyAttributes.set(m.target, new Set());
+        dirtyAttributes.get(m.target).add(m.attributeName);
       }
+    }
+    if (!scheduled && (dirtyRoots.size || dirtyAttributes.size)) {
+      scheduled = true;
+      requestAnimationFrame(processDirtyNodes);
     }
   });
 
@@ -219,20 +229,17 @@
         }
       }
       dirtyRoots.clear();
+      for (const [el, attrs] of dirtyAttributes) {
+        if (el.isConnected !== false && (el.tagName === 'TEXTAREA' || !shouldIgnoreElement(el))) {
+          translateElementAttributes(el, attrs);
+        }
+      }
+      dirtyAttributes.clear();
       // Discard mutations triggered by our own DOM updates before unlocking.
       observer.takeRecords();
     } finally {
       isModifyingDOM = false;
       scheduled = false;
-    }
-  }
-
-  function scheduleTranslation(node) {
-    if (!node) return;
-    dirtyRoots.add(node);
-    if (!scheduled) {
-      scheduled = true;
-      requestAnimationFrame(processDirtyNodes);
     }
   }
 
