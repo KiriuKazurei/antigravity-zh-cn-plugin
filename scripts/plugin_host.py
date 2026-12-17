@@ -52,6 +52,7 @@ GLOBAL_HEAL_PREF_PATH = os.path.join(PLUGINS_ROOT, ".kiriu.agy-host-heal.json")
 LEGACY_GLOBAL_HEAL_PREF_PATH = os.path.join(PLUGINS_ROOT, ".agy-host-heal.json")
 GLOBAL_EXIT_WATCHER_LOCK = os.path.join(PLUGINS_ROOT, ".kiriu.agy-exit-watcher.lock")
 GLOBAL_NOTICE_LOCK = os.path.join(PLUGINS_ROOT, ".kiriu.agy-notice.lock")
+GLOBAL_STAGE_LOCK = os.path.join(PLUGINS_ROOT, ".kiriu.agy-stage.lock")
 
 HEAL_COOLDOWN_SEC = 180
 NOTICE_COOLDOWN_SEC = 1800
@@ -399,12 +400,63 @@ def get_installed_loader_version(asar_path):
         return None
 
 
+def _is_plugin_dir_enabled(plugin_dir, dir_name, plugins_cfg):
+    manifest = read_json_safe(os.path.join(plugin_dir, "plugin.json"), is_jsonc=True) or {}
+    default_enabled = manifest.get("disabled") is not True
+    if isinstance(plugins_cfg, dict):
+        entry = plugins_cfg.get(dir_name) or plugins_cfg.get(manifest.get("name", ""))
+        if isinstance(entry, dict) and isinstance(entry.get("enabled"), bool):
+            return entry["enabled"]
+    return default_enabled
+
+
+def resolve_best_loader_source():
+    """
+    Elect the highest-version pluginLoader.js across this plugin and all enabled
+    sibling plugins under PLUGINS_ROOT. Prevents older plugins from racing ahead
+    on Antigravity updates and staging an outdated loader that triggers a second
+    restart prompt.
+    """
+    best_path = PLUGIN_LOADER_SRC if os.path.exists(PLUGIN_LOADER_SRC) else None
+    best_ver = (0, 0, 0)
+    if best_path:
+        try:
+            with open(best_path, "rb") as f:
+                best_ver = parse_loader_version(f.read(4096))
+        except Exception:
+            best_ver = (0, 0, 0)
+
+    try:
+        if PLUGINS_ROOT and os.path.isdir(PLUGINS_ROOT):
+            config_path = os.path.join(os.path.dirname(PLUGINS_ROOT), "config.json")
+            cfg = read_json_safe(config_path, is_jsonc=False)
+            plugins_cfg = cfg.get("plugins") if isinstance(cfg, dict) else None
+            for entry in sorted(os.listdir(PLUGINS_ROOT)):
+                pdir = os.path.join(PLUGINS_ROOT, entry)
+                if not os.path.isdir(pdir):
+                    continue
+                cand = os.path.join(pdir, "scripts", "pluginLoader.js")
+                if not os.path.isfile(cand):
+                    continue
+                if not _is_plugin_dir_enabled(pdir, entry, plugins_cfg):
+                    continue
+                try:
+                    with open(cand, "rb") as f:
+                        cand_ver = parse_loader_version(f.read(4096))
+                except Exception:
+                    continue
+                if best_path is None or cand_ver > best_ver:
+                    best_path = cand
+                    best_ver = cand_ver
+    except Exception:
+        pass
+    return best_path, best_ver
+
+
 def get_local_loader_version():
     try:
-        if not os.path.exists(PLUGIN_LOADER_SRC):
-            return (0, 0, 0)
-        with open(PLUGIN_LOADER_SRC, "rb") as f:
-            return parse_loader_version(f.read(4096))
+        _, best_ver = resolve_best_loader_source()
+        return best_ver
     except Exception:
         return (0, 0, 0)
 
@@ -415,15 +467,15 @@ def needs_loader_upgrade(asar_path):
     Never downgrades a newer installed pluginLoader.js to an older copy bundled in another plugin.
     """
     try:
-        if not os.path.exists(PLUGIN_LOADER_SRC):
+        best_src, local_ver = resolve_best_loader_source()
+        if not best_src or not os.path.exists(best_src):
             return (False, "local_missing")
         installed = read_asar_file(asar_path, ("dist", "pluginLoader.js"))
         if installed is None:
             return (True, "missing")
-        with open(PLUGIN_LOADER_SRC, "rb") as f:
+        with open(best_src, "rb") as f:
             expected = f.read()
         installed_ver = parse_loader_version(installed)
-        local_ver = parse_loader_version(expected)
         if installed_ver > local_ver:
             return (False, "installed_newer")
         if installed_ver < local_ver:
@@ -604,7 +656,9 @@ def patch_tray_js(tray_js):
 def build_patched_asar(src_asar, dst_asar, quiet=False):
     header, file_bytes = load_asar(src_asar)
 
-    with open(PLUGIN_LOADER_SRC, "rb") as f:
+    best_loader_src, _ = resolve_best_loader_source()
+    loader_src = best_loader_src or PLUGIN_LOADER_SRC
+    with open(loader_src, "rb") as f:
         loader_bytes = f.read()
     file_bytes[("dist", "pluginLoader.js")] = loader_bytes
     header["files"]["dist"]["files"]["pluginLoader.js"] = {
@@ -1642,6 +1696,57 @@ def make_user_notice(markdown):
     }
 
 
+def _acquire_stage_lock():
+    """Atomically claim short-lived stage lock so concurrent SessionStart hooks never race."""
+    try:
+        os.makedirs(PLUGINS_ROOT, exist_ok=True)
+    except Exception:
+        return False
+    payload = json.dumps({"pid": os.getpid(), "ts": int(time.time())}).encode("utf-8")
+    for _ in range(2):
+        try:
+            fd = os.open(GLOBAL_STAGE_LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            try:
+                os.write(fd, payload)
+            finally:
+                os.close(fd)
+            return True
+        except FileExistsError:
+            lock_data = read_json_safe(GLOBAL_STAGE_LOCK, is_jsonc=False)
+            stale = False
+            if isinstance(lock_data, dict):
+                lpid = lock_data.get("pid")
+                lts = lock_data.get("ts", 0)
+                if (isinstance(lts, (int, float)) and time.time() - lts > 60) or (
+                    isinstance(lpid, int) and lpid > 0 and not _is_pid_alive(lpid)
+                ):
+                    stale = True
+            else:
+                try:
+                    if time.time() - os.path.getmtime(GLOBAL_STAGE_LOCK) > 60:
+                        stale = True
+                except OSError:
+                    stale = True
+            if not stale:
+                return False
+            try:
+                os.remove(GLOBAL_STAGE_LOCK)
+            except OSError:
+                return False
+        except OSError:
+            return False
+    return False
+
+
+def _release_stage_lock():
+    try:
+        lock_data = read_json_safe(GLOBAL_STAGE_LOCK, is_jsonc=False)
+        if not isinstance(lock_data, dict) or lock_data.get("pid") == os.getpid():
+            os.remove(GLOBAL_STAGE_LOCK)
+    except OSError:
+        pass
+
+
 def run_session_hook():
     # Consume stdin payload cleanly without hanging
     try:
@@ -1657,7 +1762,7 @@ def run_session_hook():
     if not res_dir or not os.path.exists(asar_path):
         return {}
 
-    # Fast path: monotonic version check (never downgrades a newer installed loader)
+    # Fast path: monotonic version check (elects highest loader across all enabled plugins)
     needs_up, up_reason = needs_loader_upgrade(asar_path)
     if not needs_up:
         return {}
@@ -1669,105 +1774,69 @@ def run_session_hook():
             f"检测到旧版失效注入残留，请先手动退出 **Antigravity** 后运行：`python \"{script_path}\" restore` 再执行 `install`。"
         )
 
-    local_ver = get_local_loader_version()
+    best_loader_src, local_ver = resolve_best_loader_source()
     installed_ver = get_installed_loader_version(asar_path)
     asar_hash = file_sha256(asar_path)
-    loader_hash = file_sha256(PLUGIN_LOADER_SRC) if os.path.exists(PLUGIN_LOADER_SRC) else ""
+    loader_hash = file_sha256(best_loader_src) if (best_loader_src and os.path.exists(best_loader_src)) else ""
     change_kind = detect_asar_change_kind(asar_path, up_reason)
     heal_key = f"{change_kind}:{asar_hash}:{loader_hash}"
     now = int(time.time())
 
-    # 防拉锯保护：同版本下 app.asar 被第三方插件或外部工具改写时，不静默覆写、不拉起 exit-watcher
-    if change_kind == "external_rewrite":
-        write_heal_log(
-            f"Detected same-version external rewrite of app.asar (v{cur_ver}, hash={asar_hash[:12]}); skipping auto-stage to avoid ping-pong with third-party plugins."
-        )
-        notice_lock = GLOBAL_NOTICE_LOCK
-        claimed_lock = False
-        try:
-            os.makedirs(PLUGINS_ROOT, exist_ok=True)
-            try:
-                fd = os.open(notice_lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                os.close(fd)
-                claimed_lock = True
-            except FileExistsError:
-                try:
-                    if time.time() - os.path.getmtime(notice_lock) > 15:
-                        os.remove(notice_lock)
-                except OSError:
-                    pass
-                return {}
+    # 防并发抢跑：同一时刻仅允许一个插件的 SessionStart 钩子执行预构建与提醒
+    if not _acquire_stage_lock():
+        return {}
 
+    try:
+        # 防拉锯保护：同版本下 app.asar 被第三方插件或外部工具改写时，不静默覆写、不拉起 exit-watcher
+        if change_kind == "external_rewrite":
+            write_heal_log(
+                f"Detected same-version external rewrite of app.asar (v{cur_ver}, hash={asar_hash[:12]}); skipping auto-stage to avoid ping-pong with third-party plugins."
+            )
             pref = load_global_heal_pref()
             if pref.get("last_notice_key") == heal_key and (now - pref.get("last_notice_ts", 0)) < NOTICE_COOLDOWN_SEC:
                 return {}
             pref["last_notice_key"] = heal_key
             pref["last_notice_ts"] = now
             save_global_heal_pref(pref)
-        finally:
-            if claimed_lock:
-                try:
-                    os.remove(notice_lock)
-                except OSError:
-                    pass
-
-        return make_user_notice(
-            f"**[插件宿主外部改写提醒]** 检测到 **Antigravity** 版本未变化（`v{cur_ver}`），但 `app.asar` 已被其他插件或工具改写，导致当前插件加载器失效。\n\n"
-            f"为避免与第三方插件互相覆盖拉锯，已暂停自动自愈且未触碰任何文件。如需在**保留对方改动的基础上增量合并共存**，请手动运行：\n"
-            f"- `python \"{script_path}\" stage`（随后手动退出重启生效）或退出软件后运行 `python \"{script_path}\" install`。"
-        )
-
-    # Pre-stage only if not already staged for the same app version, same base hash, and >= local loader version
-    pref_snapshot = load_global_heal_pref()
-    need_stage = True
-    if os.path.exists(staged_path):
-        staged_app_ver = get_asar_version(staged_path)
-        staged_ver = get_installed_loader_version(staged_path) or (0, 0, 0)
-        same_app_ver = bool(staged_app_ver and cur_ver != "unknown" and staged_app_ver == cur_ver)
-        same_base_hash = pref_snapshot.get("staged_base_hash") == asar_hash
-        if same_app_ver and same_base_hash and staged_ver >= local_ver and local_ver > (0, 0, 0):
-            need_stage = False
-        elif same_app_ver and same_base_hash and time.time() - os.path.getmtime(staged_path) < 45 and staged_ver >= local_ver:
-            need_stage = False
-
-    if need_stage:
-        try:
-            ensure_clean_backup(asar_path, bak_path, quiet=True)
-            # 始终基于当前 app.asar 原地增量构建，保留任何第三方插件改动
-            build_patched_asar(asar_path, staged_path, quiet=True)
-            record_staged_base_state(asar_path)
-            write_heal_log(
-                f"Pre-staged {KIRIU_STAGED_FILENAME} incrementally for v{cur_ver} (kind={change_kind}, loader {format_loader_version(installed_ver) if installed_ver is not None else 'none'} -> {format_loader_version(local_ver)}, reason={up_reason})"
-            )
-        except Exception as exc:
-            write_heal_log(f"Pre-stage failed for v{cur_ver}: {exc}")
             return make_user_notice(
-                f"检测到 **Antigravity**（`v{cur_ver}`）需要更新插件宿主，但增量预构建失败（未做任何中断操作，不影响正常使用）：`{exc}`"
+                f"**[插件宿主外部改写提醒]** 检测到 **Antigravity** 版本未变化（`v{cur_ver}`），但 `app.asar` 已被其他插件或工具改写，导致当前插件加载器失效。\n\n"
+                f"为避免与第三方插件互相覆盖拉锯，已暂停自动自愈且未触碰任何文件。如需在**保留对方改动的基础上增量合并共存**，请手动运行：\n"
+                f"- `python \"{script_path}\" stage`（随后手动退出重启生效）或退出软件后运行 `python \"{script_path}\" install`。"
             )
 
-    # Start silent, non-disruptive exit watcher (never kills Antigravity)
-    try:
-        spawn_exit_watcher(res_dir)
-    except Exception as exc:
-        write_heal_log(f"Failed to spawn exit watcher: {exc}")
+        # Pre-stage only if not already staged for the same app version, same base hash, and >= elected loader version
+        pref_snapshot = load_global_heal_pref()
+        need_stage = True
+        if os.path.exists(staged_path):
+            staged_app_ver = get_asar_version(staged_path)
+            staged_ver = get_installed_loader_version(staged_path) or (0, 0, 0)
+            same_app_ver = bool(staged_app_ver and cur_ver != "unknown" and staged_app_ver == cur_ver)
+            same_base_hash = pref_snapshot.get("staged_base_hash") == asar_hash
+            if same_app_ver and same_base_hash and staged_ver >= local_ver and local_ver > (0, 0, 0):
+                need_stage = False
+            elif same_app_ver and same_base_hash and time.time() - os.path.getmtime(staged_path) < 45 and staged_ver >= local_ver:
+                need_stage = False
 
-    # Global notice cooldown with atomic short lock so concurrent hooks never spam duplicate notices
-    notice_lock = GLOBAL_NOTICE_LOCK
-    claimed_lock = False
-    try:
-        os.makedirs(PLUGINS_ROOT, exist_ok=True)
-        try:
-            fd = os.open(notice_lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            os.close(fd)
-            claimed_lock = True
-        except FileExistsError:
-            # Another concurrent hook is currently emitting a notice; clear only if stale (>15s)
+        if need_stage:
             try:
-                if time.time() - os.path.getmtime(notice_lock) > 15:
-                    os.remove(notice_lock)
-            except OSError:
-                pass
-            return {}
+                ensure_clean_backup(asar_path, bak_path, quiet=True)
+                # 始终基于当前 app.asar 原地增量构建，保留任何第三方插件改动
+                build_patched_asar(asar_path, staged_path, quiet=True)
+                record_staged_base_state(asar_path)
+                write_heal_log(
+                    f"Pre-staged {KIRIU_STAGED_FILENAME} incrementally for v{cur_ver} (kind={change_kind}, loader {format_loader_version(installed_ver) if installed_ver is not None else 'none'} -> {format_loader_version(local_ver)}, reason={up_reason})"
+                )
+            except Exception as exc:
+                write_heal_log(f"Pre-stage failed for v{cur_ver}: {exc}")
+                return make_user_notice(
+                    f"检测到 **Antigravity**（`v{cur_ver}`）需要更新插件宿主，但增量预构建失败（未做任何中断操作，不影响正常使用）：`{exc}`"
+                )
+
+        # Start silent, non-disruptive exit watcher (never kills Antigravity)
+        try:
+            spawn_exit_watcher(res_dir)
+        except Exception as exc:
+            write_heal_log(f"Failed to spawn exit watcher: {exc}")
 
         pref = load_global_heal_pref()
         last_notice_key = pref.get("last_notice_key", "")
@@ -1778,24 +1847,20 @@ def run_session_hook():
         pref["last_notice_key"] = heal_key
         pref["last_notice_ts"] = now
         save_global_heal_pref(pref)
-    finally:
-        if claimed_lock:
-            try:
-                os.remove(notice_lock)
-            except OSError:
-                pass
 
-    reason_text = (
-        f"检测到插件宿主加载器有新版本（`{format_loader_version(installed_ver)}` → `{format_loader_version(local_ver)}`）"
-        if installed_ver is not None
-        else f"检测到 **Antigravity**（`v{cur_ver}`）尚未注入插件宿主加载器（`{format_loader_version(local_ver)}`）"
-    )
-    return make_user_notice(
-        f"**[插件宿主更新提醒]** {reason_text}。\n\n"
-        f"增量补丁包 `{KIRIU_STAGED_FILENAME}` 已安全预编译就绪（基于当前 `app.asar` 原地增量构建，保留第三方插件改动，且**不会强制关闭或打断你当前的工作**）。请选择：\n"
-        f"- **手动重启生效**：在你方便时手动完全退出 **Antigravity**，后台监听会在软件自然退出后静默完成替换，下次打开即生效；\n"
-        f"- **暂时禁用提醒**：若当前不想更新，可运行 `python \"{script_path}\" disable-heal`（默认暂停 24 小时，加 `--permanent` 永久暂停，随时可用 `enable-heal` 恢复）。"
-    )
+        reason_text = (
+            f"检测到插件宿主加载器有新版本（`{format_loader_version(installed_ver)}` → `{format_loader_version(local_ver)}`）"
+            if installed_ver is not None
+            else f"检测到 **Antigravity**（`v{cur_ver}`）尚未注入插件宿主加载器（`{format_loader_version(local_ver)}`）"
+        )
+        return make_user_notice(
+            f"**[插件宿主更新提醒]** {reason_text}。\n\n"
+            f"增量补丁包 `{KIRIU_STAGED_FILENAME}` 已安全预编译就绪（基于当前 `app.asar` 原地增量构建，保留第三方插件改动，且**不会强制关闭或打断你当前的工作**）。请选择：\n"
+            f"- **手动重启生效**：在你方便时手动完全退出 **Antigravity**，后台监听会在软件自然退出后静默完成替换，下次打开即生效；\n"
+            f"- **暂时禁用提醒**：若当前不想更新，可运行 `python \"{script_path}\" disable-heal`（默认暂停 24 小时，加 `--permanent` 永久暂停，随时可用 `enable-heal` 恢复）。"
+        )
+    finally:
+        _release_stage_lock()
 
 
 if __name__ == "__main__":

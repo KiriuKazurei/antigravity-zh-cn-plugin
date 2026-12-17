@@ -1,6 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-const PLUGIN_LOADER_VERSION = "2.6.3";
+const PLUGIN_LOADER_VERSION = "2.6.4";
 exports.PLUGIN_LOADER_VERSION = PLUGIN_LOADER_VERSION;
 exports.attachWebContents = attachWebContents;
 exports.translateTrayItem = translateTrayItem;
@@ -315,6 +315,10 @@ try{
     GetCascadeTrajectoryGeneratorMetadata:1
   };
   var CASCADE_METHODS = {
+    StreamAgentStateUpdates:1,
+    RequestAgentStatePageUpdate:1,
+    GetConversationMetadata:1,
+    StartCascade:1,
     GetCascadeTrajectory:1,
     GetCascadeTrajectorySteps:1,
     GetCascadeTrajectoryGeneratorMetadata:1,
@@ -324,7 +328,9 @@ try{
     StreamUserTrajectoryReactiveUpdates:1,
     StreamCascadeReactiveUpdates:1
   };
-  var WS_CASCADE_RE = /GetCascadeTrajectorySteps|GetCascadeTrajectoryGeneratorMetadata|GetCascadeTrajectoryExecutorMetadatas|GetCascadeTrajectory|GetTrajectoryTurns|SendUserCascadeMessage|StreamCascadeReactiveUpdates|StreamUserTrajectoryReactiveUpdates/;
+  var WS_CASCADE_RE = /StreamAgentStateUpdates|RequestAgentStatePageUpdate|GetConversationMetadata|StartCascade|GetCascadeTrajectorySteps|GetCascadeTrajectoryGeneratorMetadata|GetCascadeTrajectoryExecutorMetadatas|GetCascadeTrajectory|GetTrajectoryTurns|SendUserCascadeMessage|StreamCascadeReactiveUpdates|StreamUserTrajectoryReactiveUpdates/;
+  var UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+  var KEYED_CID_RE = /"(?:cascadeId|conversationId|trajectoryId)"\s*:\s*"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"/i;
   function toAsciiPreview(body, limit){
     if(typeof body === 'string') return body;
     if(body instanceof ArrayBuffer){
@@ -341,6 +347,14 @@ try{
     }
     return txt;
   }
+  function emitCascadeId(cid, method){
+    if(cid && window.__AGY_CAPTURED_CASCADE_ID__ !== cid){
+      window.__AGY_CAPTURED_CASCADE_ID__ = cid;
+      if(typeof window.__AGY_ON_CASCADE_CHANGE__ === 'function'){
+        try{ window.__AGY_ON_CASCADE_CHANGE__(cid, method); }catch(_){}
+      }
+    }
+  }
   function scanCascadeId(method, body){
     if(!method || !CASCADE_METHODS[method] || !body) return;
     try{
@@ -348,32 +362,48 @@ try{
       if(typeof body === 'string'){
         var trimmed = body.trim();
         if(trimmed.charAt(0) === '{'){
-          var obj = JSON.parse(trimmed);
-          cid = (obj && (obj.cascadeId || obj.trajectoryId || obj.conversationId)) || '';
-        }
-        if(!cid){
-          var m = body.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
+          try{
+            var obj = JSON.parse(trimmed);
+            if(obj && typeof obj === 'object'){
+              if(obj.headers && typeof obj.headers === 'object') scanHeaders(obj.headers);
+              if(obj.procedure !== undefined || obj.streamId !== undefined || obj.type !== undefined){
+                var isStart = !obj.type || obj.type === 'start';
+                var payload = obj.payload && typeof obj.payload === 'object' ? obj.payload : null;
+                cid = (isStart && payload && (payload.cascadeId || payload.conversationId || payload.trajectoryId)) || '';
+              }else{
+                cid = obj.cascadeId || obj.trajectoryId || obj.conversationId || '';
+              }
+            }
+          }catch(_e){
+            var mk = trimmed.match(KEYED_CID_RE);
+            if(mk) cid = mk[1];
+          }
+        }else{
+          var m = body.match(UUID_RE);
           if(m) cid = m[0];
         }
       }else{
         var txt = toAsciiPreview(body, 512);
-        var mb = txt && txt.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
-        if(mb) cid = mb[0];
-      }
-      if(cid && window.__AGY_CAPTURED_CASCADE_ID__ !== cid){
-        window.__AGY_CAPTURED_CASCADE_ID__ = cid;
-        if(typeof window.__AGY_ON_CASCADE_CHANGE__ === 'function'){
-          try{ window.__AGY_ON_CASCADE_CHANGE__(cid, method); }catch(_){}
+        var trimmedTxt = txt ? txt.trim() : '';
+        if(trimmedTxt.charAt(0) === '{'){
+          var mkt = trimmedTxt.match(KEYED_CID_RE);
+          if(mkt) cid = mkt[1];
+        }else if(txt){
+          var mb = txt.match(UUID_RE);
+          if(mb) cid = mb[0];
         }
       }
+      emitCascadeId(cid, method);
     }catch(_){}
   }
   function keepHeader(k, v){
     if(!k || v === undefined || v === null) return;
+    var val = Array.isArray(v) ? v[0] : v;
+    if(val === undefined || val === null) return;
     var l = String(k).toLowerCase();
     if(l === 'x-codeium-ui-token' || l === 'x-codeium-csrf-token' || l === 'authorization' || l === 'x-requested-with' || l === 'connect-protocol-version'){
-      var changed = H[l] !== String(v);
-      H[l] = String(v);
+      var changed = H[l] !== String(val);
+      H[l] = String(val);
       if(changed && typeof window.__AGY_ON_RPC_HEADERS__ === 'function'){
         try{ window.__AGY_ON_RPC_HEADERS__(H); }catch(_){}
       }
@@ -474,9 +504,31 @@ try{
         try{
           var wsUrl = typeof this.url === 'string' ? this.url : '';
           if(!wsUrl || wsUrl.indexOf('connect-websocket') !== -1){
-            var preview = toAsciiPreview(body, 768);
-            var mm = preview && preview.match(WS_CASCADE_RE);
-            if(mm) scanCascadeId(mm[0], preview);
+            if(typeof body === 'string' && body.trim().charAt(0) === '{'){
+              try{
+                var frame = JSON.parse(body);
+                if(frame && typeof frame === 'object'){
+                  if(frame.headers && typeof frame.headers === 'object') scanHeaders(frame.headers);
+                  var proc = typeof frame.procedure === 'string' ? frame.procedure : '';
+                  var pidx = proc.indexOf(PREFIX);
+                  var mname = pidx !== -1 ? proc.slice(pidx + PREFIX.length).split('?')[0] : '';
+                  if(mname && CASCADE_METHODS[mname] && (!frame.type || frame.type === 'start') && frame.payload && typeof frame.payload === 'object'){
+                    var fcid = frame.payload.cascadeId || frame.payload.conversationId || frame.payload.trajectoryId || '';
+                    emitCascadeId(fcid, mname);
+                  }
+                }
+              }catch(_e){
+                var mmStr = body.match(WS_CASCADE_RE);
+                if(mmStr) scanCascadeId(mmStr[0], body);
+              }
+            }else{
+              var preview = toAsciiPreview(body, 768);
+              var mm = preview && preview.match(WS_CASCADE_RE);
+              if(mm){
+                var after = preview.slice(mm.index + mm[0].length);
+                scanCascadeId(mm[0], preview.trim().charAt(0) === '{' ? preview : after);
+              }
+            }
           }
         }catch(_){}
         return origWsSend.apply(this, arguments);
