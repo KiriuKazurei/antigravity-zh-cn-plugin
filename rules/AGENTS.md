@@ -6,7 +6,7 @@
 
 ## 2. 专有名词与技术术语保护规范
 以下技术术语和专有名词在任何情况下**严格保持英文原文**，禁止机械直译：
-- **品牌与大模型**：`Gemini`, `Antigravity`, `Claude`, `OpenAI`, `Gemini Flash`, `Gemini Pro`, `Gemini Next`
+- **品牌与大模型**：`Gemini`, `Antigravity`, `Claude`, `OpenAI`, `Gemini Flash`, `Gemini Pro`, `Gemini Next`, `Gemini Neon`, `Gemini Carbon`, `Gemini Helium`, `Gemini Hydrogen`, `Orchestrator`
 - **协议与数据格式**：`MCP` (Model Context Protocol), `API`, `HTTP`, `HTTPS`, `REST`, `JSON`, `YAML`, `JSONL`, `VCS`, `SSH`
 - **编程语言与基础设施**：`Git`, `GitHub`, `Python`, `Node.js`, `Electron`, `Bash`, `PowerShell`, `VS Code`, `Docker`, `DevTools`
 - **Antigravity 核心概念**：
